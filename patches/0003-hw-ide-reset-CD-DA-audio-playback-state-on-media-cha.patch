@@ -1,0 +1,77 @@
+From 680ad461bac73ac3a8538b510a737d99e1bbc874 Mon Sep 17 00:00:00 2001
+From: zirize <zirize@gmail.com>
+Date: Thu, 19 Nov 2026 22:40:50 +0900
+Subject: [PATCH 3/3] hw/ide: reset CD-DA audio playback state on media change
+
+---
+ hw/ide/cdrom-cue.c | 18 ++++++++++++++++++
+ hw/ide/cdrom-cue.h |  1 +
+ hw/ide/core.c      |  4 ++--
+ 3 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/hw/ide/cdrom-cue.c b/hw/ide/cdrom-cue.c
+index 55ee508944..721402bc3c 100644
+--- a/hw/ide/cdrom-cue.c
++++ b/hw/ide/cdrom-cue.c
+@@ -1018,6 +1018,24 @@ void cdrom_audio_stop(IDEState *s)
+     }
+ }
+ 
++void cdrom_audio_reset(IDEState *s)
++{
++    CdromAudioState *a = s->cd_audio;
++    if (!a) {
++        return;
++    }
++    if (a->voice && a->audio_be) {
++        audio_be_set_active_out(a->audio_be, a->voice, 0);
++    }
++    a->status = CDROM_AUDIO_NO_STATUS;
++    a->cur_lba = 0;
++    a->end_lba = 0;
++    a->sector_offset = 0;
++    a->cached_lba = UINT32_MAX;
++    a->fallback_start_lba = 0;
++    a->fallback_start_ns = 0;
++}
++
+ uint8_t cdrom_audio_get_status(IDEState *s, uint32_t *cur_lba)
+ {
+     CdromAudioState *a = s->cd_audio;
+diff --git a/hw/ide/cdrom-cue.h b/hw/ide/cdrom-cue.h
+index 65a6ac4060..39c58c4ec0 100644
+--- a/hw/ide/cdrom-cue.h
++++ b/hw/ide/cdrom-cue.h
+@@ -107,6 +107,7 @@ void cdrom_audio_cleanup(IDEState *s);
+ int cdrom_audio_play(IDEState *s, uint32_t start_lba, uint32_t end_lba);
+ int cdrom_audio_pause_resume(IDEState *s, bool resume);
+ void cdrom_audio_stop(IDEState *s);
++void cdrom_audio_reset(IDEState *s);
+ uint8_t cdrom_audio_get_status(IDEState *s, uint32_t *cur_lba);
+ 
+ #endif /* HW_IDE_CDROM_CUE_H */
+diff --git a/hw/ide/core.c b/hw/ide/core.c
+index 777fc7625e..9c36b0d533 100644
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -1230,7 +1230,7 @@ static void ide_cd_refresh_cue(IDEState *s, Error **errp)
+ {
+     const char *fname;
+ 
+-    cdrom_audio_stop(s);
++    cdrom_audio_reset(s);
+     cdrom_cue_close(s->cue);
+     s->cue = NULL;
+ 
+@@ -1262,7 +1262,7 @@ static void ide_cd_change_cb(void *opaque, bool load, Error **errp)
+     if (load) {
+         ide_cd_refresh_cue(s, errp);
+     } else {
+-        cdrom_audio_stop(s);
++        cdrom_audio_reset(s);
+         cdrom_cue_close(s->cue);
+         s->cue = NULL;
+     }
+-- 
+2.53.0
+

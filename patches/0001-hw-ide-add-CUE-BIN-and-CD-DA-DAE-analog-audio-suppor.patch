@@ -1,0 +1,2168 @@
+From 88126040504cf1e3237b8df14579d9c8cd864ca6 Mon Sep 17 00:00:00 2001
+From: zirize <zirize@gmail.com>
+Date: Thu, 19 Nov 2026 22:03:00 +0900
+Subject: [PATCH 1/3] hw/ide: add CUE/BIN and CD-DA (DAE + analog audio)
+ support to ide-cd
+
+---
+ hw/ide/atapi.c           |  574 +++++++++++++++++++--
+ hw/ide/cdrom-cue.c       | 1052 ++++++++++++++++++++++++++++++++++++++
+ hw/ide/cdrom-cue.h       |  112 ++++
+ hw/ide/core.c            |   63 ++-
+ hw/ide/ide-dev.c         |    1 +
+ hw/ide/ide-internal.h    |    4 +
+ hw/ide/meson.build       |    2 +-
+ include/hw/ide/ide-dev.h |    6 +
+ 8 files changed, 1773 insertions(+), 41 deletions(-)
+ create mode 100644 hw/ide/cdrom-cue.c
+ create mode 100644 hw/ide/cdrom-cue.h
+
+diff --git a/hw/ide/atapi.c b/hw/ide/atapi.c
+index 0ea149ad8c..57fab8d78d 100644
+--- a/hw/ide/atapi.c
++++ b/hw/ide/atapi.c
+@@ -29,6 +29,7 @@
+ #include "system/block-backend.h"
+ #include "scsi/constants.h"
+ #include "ide-internal.h"
++#include "cdrom-cue.h"
+ #include "trace.h"
+ 
+ #define ATAPI_SECTOR_BITS (2 + BDRV_SECTOR_BITS)
+@@ -55,6 +56,21 @@ static void lba_to_msf(uint8_t *buf, int lba)
+     buf[2] = lba % 75;
+ }
+ 
++static void lba_to_msf_rel(uint8_t *buf, int lba)
++{
++    if (lba < 0) {
++        lba = 0;
++    }
++    buf[0] = (lba / 75) / 60;
++    buf[1] = (lba / 75) % 60;
++    buf[2] = lba % 75;
++}
++
++static int msf_to_lba(uint8_t m, uint8_t s, uint8_t f)
++{
++    return (m * 60 + s) * 75 + f - 150;
++}
++
+ static inline int media_present(IDEState *s)
+ {
+     return !s->tray_open && s->nb_sectors > 0;
+@@ -154,6 +170,42 @@ static int cd_read_sector(IDEState *s)
+     /* a burst is bounded by the byte count limit, so it fits io_buffer */
+     assert(nsec * s->cd_sector_size <= s->io_buffer_total_len);
+ 
++    if (s->cue) {
++        int i, ret;
++        uint8_t *buf;
++
++        trace_cd_read_sector(s->lba);
++        for (i = 0; i < nsec; i++) {
++            if (s->cd_sector_size == 2352) {
++                ret = cdrom_cue_read_raw_sector(s->cue, s->lba + i,
++                                                s->io_buffer + i * 2352);
++            } else {
++                ret = cdrom_cue_read_data_sector(s->cue, s->lba + i,
++                                                 s->io_buffer + i * 2048);
++            }
++            if (ret < 0) {
++                return ret;
++            }
++        }
++
++        s->status &= ~BUSY_STAT;
++        s->nsector = (s->nsector & ~7) | ATAPI_INT_REASON_IO;
++        s->lcyl = et & 0xff;
++        s->hcyl = (et >> 8) & 0xff;
++        ide_bus_set_irq(s->bus);
++
++        buf = s->io_buffer + skip;
++        s->packet_transfer_size -= et;
++        s->lba += (skip + et) / s->cd_sector_size;
++        s->io_buffer_index = (skip + et) % s->cd_sector_size;
++        s->elementary_transfer_size = 0;
++
++        if (ide_transfer_start_norecurse(s, buf, et, ide_atapi_cmd_reply_end)) {
++            ide_atapi_cmd_reply_end(s);
++        }
++        return 0;
++    }
++
+     /*
+      * Read the payload packed at the front of io_buffer; the 2352 raw case is
+      * unpacked into place on completion.
+@@ -348,6 +400,42 @@ static void ide_atapi_cmd_read_dma_cb(void *opaque, int ret)
+         }
+     }
+ 
++    if (s->cue && s->lba != -1) {
++        int max_sec = (IDE_DMA_BUF_SECTORS * 512) / s->cd_sector_size;
++        while (s->packet_transfer_size > 0) {
++            int rem = s->packet_transfer_size / s->cd_sector_size;
++            int i;
++            n = MIN(rem, max_sec);
++            if (n <= 0) {
++                break;
++            }
++            for (i = 0; i < n; i++) {
++                if (s->cd_sector_size == 2352) {
++                    ret = cdrom_cue_read_raw_sector(s->cue, s->lba + i,
++                                                    s->io_buffer + i * 2352);
++                } else {
++                    ret = cdrom_cue_read_data_sector(s->cue, s->lba + i,
++                                                     s->io_buffer + i * 2048);
++                }
++                if (ret < 0) {
++                    ide_atapi_io_error(s, ret);
++                    goto eot;
++                }
++            }
++            s->io_buffer_index = 0;
++            s->io_buffer_size = n * s->cd_sector_size;
++            s->lba += n;
++            s->packet_transfer_size -= s->io_buffer_size;
++            if (s->bus->dma->ops->rw_buf(s->bus->dma, 1) == 0) {
++                goto eot;
++            }
++        }
++        s->status = READY_STAT | SEEK_STAT;
++        s->nsector = (s->nsector & ~7) | ATAPI_INT_REASON_IO | ATAPI_INT_REASON_CD;
++        ide_bus_set_irq(s->bus);
++        goto eot;
++    }
++
+     if (s->io_buffer_size > 0) {
+         /*
+          * For a cdrom read sector command (s->lba != -1),
+@@ -856,8 +944,13 @@ static void cmd_mode_sense(IDEState *s, uint8_t *buf)
+ 
+     switch(action) {
+     case 0: /* current values */
++    case 1: /* changeable values */
++    case 2: /* default values */
+         switch(code) {
+         case MODE_PAGE_R_W_ERROR: /* error recovery */
++            if (action != 0) {
++                goto error_cmd;
++            }
+             stw_be_p(&buf[0], 16 - 2);
+             buf[2] = 0x70;
+             buf[3] = 0;
+@@ -877,25 +970,40 @@ static void cmd_mode_sense(IDEState *s, uint8_t *buf)
+             ide_atapi_cmd_reply(s, 16, max_len);
+             break;
+         case MODE_PAGE_AUDIO_CTL:
++            memset(buf, 0, 24);
+             stw_be_p(&buf[0], 24 - 2);
+             buf[2] = 0x70;
+-            buf[3] = 0;
+-            buf[4] = 0;
+-            buf[5] = 0;
+-            buf[6] = 0;
+-            buf[7] = 0;
+-
+             buf[8] = MODE_PAGE_AUDIO_CTL;
+             buf[9] = 24 - 10;
+-            /* Fill with CDROM audio volume */
+-            buf[17] = 0;
+-            buf[19] = 0;
+-            buf[21] = 0;
+-            buf[23] = 0;
++            buf[10] = 0x04; /* IMMED = 1 */
++            if (action == 1) {
++                /* changeable values */
++                buf[16] = 0x0f; buf[17] = 0xff;
++                buf[18] = 0x0f; buf[19] = 0xff;
++                buf[20] = 0x0f; buf[21] = 0xff;
++                buf[22] = 0x0f; buf[23] = 0xff;
++            } else if (action == 2 || !s->cd_audio) {
++                /* default values */
++                buf[16] = 0x01; buf[17] = 0xff;
++                buf[18] = 0x02; buf[19] = 0xff;
++            } else {
++                /* current values */
++                buf[16] = s->cd_audio->port_sel[0];
++                buf[17] = s->cd_audio->port_vol[0];
++                buf[18] = s->cd_audio->port_sel[1];
++                buf[19] = s->cd_audio->port_vol[1];
++                buf[20] = s->cd_audio->port_sel[2];
++                buf[21] = s->cd_audio->port_vol[2];
++                buf[22] = s->cd_audio->port_sel[3];
++                buf[23] = s->cd_audio->port_vol[3];
++            }
+ 
+             ide_atapi_cmd_reply(s, 24, max_len);
+             break;
+         case MODE_PAGE_CAPABILITIES:
++            if (action != 0) {
++                goto error_cmd;
++            }
+             stw_be_p(&buf[0], 30 - 2);
+             buf[2] = 0x70;
+             buf[3] = 0;
+@@ -909,18 +1017,18 @@ static void cmd_mode_sense(IDEState *s, uint8_t *buf)
+             buf[10] = 0x3b; /* read CDR/CDRW/DVDROM/DVDR/DVDRAM */
+             buf[11] = 0x00;
+ 
+-            /* Claim PLAY_AUDIO capability (0x01) since some Linux
+-               code checks for this to automount media. */
++            /* Audio Play (0x01), Mode 2 Form 1/2, Multi Session */
+             buf[12] = 0x71;
+-            buf[13] = 3 << 5;
++            /* CD-DA Commands Supported (0x01) + CD-DA Stream Accurate (0x02) */
++            buf[13] = (3 << 5) | 0x03;
+             buf[14] = (1 << 0) | (1 << 3) | (1 << 5);
+             if (s->tray_locked) {
+                 buf[14] |= 1 << 1;
+             }
+-            buf[15] = 0x00; /* No volume & mute control, no changer */
++            /* Separate volume levels per channel (0x01) + Separate mute (0x02) */
++            buf[15] = 0x03;
+             stw_be_p(&buf[16], 704); /* 4x read speed */
+-            buf[18] = 0; /* Two volume levels */
+-            buf[19] = 2;
++            stw_be_p(&buf[18], 256); /* 256 volume levels */
+             stw_be_p(&buf[20], 512); /* 512k buffer */
+             stw_be_p(&buf[22], 704); /* 4x read speed current */
+             buf[24] = 0;
+@@ -935,10 +1043,6 @@ static void cmd_mode_sense(IDEState *s, uint8_t *buf)
+             goto error_cmd;
+         }
+         break;
+-    case 1: /* changeable values */
+-        goto error_cmd;
+-    case 2: /* default values */
+-        goto error_cmd;
+     default:
+     case 3: /* saved values */
+         ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
+@@ -988,29 +1092,38 @@ static void cmd_read(IDEState *s, uint8_t* buf)
+         return;
+     }
+ 
++    cdrom_audio_stop(s);
++    if (s->cue && cdrom_cue_lba_is_audio(s->cue, lba)) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
++                            ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++        return;
++    }
++
+     ide_atapi_cmd_read(s, lba, nb_sectors, 2048);
+ }
+ 
+-static void cmd_read_cd(IDEState *s, uint8_t* buf)
++static void cmd_read_cd_common(IDEState *s, uint32_t lba, uint32_t nb_sectors,
++                               uint8_t expected_type, uint8_t transfer_request,
++                               uint8_t subchannel)
+ {
+-    unsigned int nb_sectors, lba, transfer_request;
+-
+-    /* Total logical sectors of ATAPI_SECTOR_SIZE(=2048) bytes */
+     uint64_t total_sectors = s->nb_sectors >> 2;
++    bool is_audio;
+ 
+-    nb_sectors = (buf[6] << 16) | (buf[7] << 8) | buf[8];
+     if (nb_sectors == 0) {
+         ide_atapi_cmd_ok(s);
+         return;
+     }
+ 
+-    lba = ldl_be_p(buf + 2);
+     if (lba >= total_sectors || lba + nb_sectors - 1 >= total_sectors) {
+         ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
+         return;
+     }
+ 
+-    transfer_request = buf[9] & 0xf8;
++    if (subchannel != 0) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
++        return;
++    }
++
+     if (transfer_request == 0x00) {
+         /* nothing */
+         ide_atapi_cmd_ok(s);
+@@ -1022,6 +1135,26 @@ static void cmd_read_cd(IDEState *s, uint8_t* buf)
+         return;
+     }
+ 
++    cdrom_audio_stop(s);
++    is_audio = s->cue ? cdrom_cue_lba_is_audio(s->cue, lba) : false;
++
++    if (expected_type == 1 && !is_audio) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
++                            ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++        return;
++    }
++    if (expected_type >= 2 && is_audio) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
++                            ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++        return;
++    }
++
++    if (is_audio) {
++        /* MMC-3 Table 255: any non-zero main channel flag on CD-DA reads 2352B */
++        ide_atapi_cmd_read(s, lba, nb_sectors, 2352);
++        return;
++    }
++
+     switch (transfer_request) {
+     case 0x10:
+         /* normal read */
+@@ -1038,6 +1171,34 @@ static void cmd_read_cd(IDEState *s, uint8_t* buf)
+     }
+ }
+ 
++static void cmd_read_cd(IDEState *s, uint8_t* buf)
++{
++    uint32_t nb_sectors = (buf[6] << 16) | (buf[7] << 8) | buf[8];
++    uint32_t lba = ldl_be_p(buf + 2);
++    uint8_t expected_type = (buf[1] >> 2) & 0x07;
++    uint8_t transfer_request = buf[9] & 0xf8;
++    uint8_t subchannel = buf[10] & 0x07;
++
++    cmd_read_cd_common(s, lba, nb_sectors, expected_type,
++                       transfer_request, subchannel);
++}
++
++static void cmd_read_cd_msf(IDEState *s, uint8_t *buf)
++{
++    int start_lba = msf_to_lba(buf[3], buf[4], buf[5]);
++    int end_lba = msf_to_lba(buf[6], buf[7], buf[8]);
++    uint8_t expected_type = (buf[1] >> 2) & 0x07;
++    uint8_t transfer_request = buf[9] & 0xf8;
++    uint8_t subchannel = buf[10] & 0x07;
++
++    if (start_lba < 0 || end_lba < start_lba) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
++        return;
++    }
++    cmd_read_cd_common(s, (uint32_t)start_lba, (uint32_t)(end_lba - start_lba),
++                       expected_type, transfer_request, subchannel);
++}
++
+ static void cmd_seek(IDEState *s, uint8_t* buf)
+ {
+     unsigned int lba;
+@@ -1049,6 +1210,7 @@ static void cmd_seek(IDEState *s, uint8_t* buf)
+         return;
+     }
+ 
++    cdrom_audio_stop(s);
+     ide_atapi_cmd_ok(s);
+ }
+ 
+@@ -1065,6 +1227,10 @@ static void cmd_start_stop_unit(IDEState *s, uint8_t* buf)
+         return;
+     }
+ 
++    if (!start) {
++        cdrom_audio_stop(s);
++    }
++
+     if (loej) {
+         if (!start && !s->tray_open && s->tray_locked) {
+             sense = blk_is_inserted(s->blk)
+@@ -1103,27 +1269,43 @@ static void cmd_read_toc_pma_atip(IDEState *s, uint8_t* buf)
+     uint64_t total_sectors = s->nb_sectors >> 2;
+ 
+     max_len = lduw_be_p(buf + 7);
+-    format = buf[9] >> 6;
++    format = buf[2] & 0x0f;
++    if (format == 0) {
++        format = buf[9] >> 6;
++    }
+     msf = (buf[1] >> 1) & 1;
+     start_track = buf[6];
+ 
+     switch(format) {
+     case 0:
+-        len = cdrom_read_toc(total_sectors, buf, msf, start_track);
++        if (s->cue) {
++            len = cdrom_cue_read_toc(s->cue, buf, msf, start_track);
++        } else {
++            len = cdrom_read_toc(total_sectors, buf, msf, start_track);
++        }
+         if (len < 0)
+             goto error_cmd;
+         ide_atapi_cmd_reply(s, len, max_len);
+         break;
+     case 1:
+         /* multi session : only a single session defined */
+-        memset(buf, 0, 12);
+-        buf[1] = 0x0a;
+-        buf[2] = 0x01;
+-        buf[3] = 0x01;
+-        ide_atapi_cmd_reply(s, 12, max_len);
++        if (s->cue) {
++            len = cdrom_cue_read_toc_session(s->cue, buf, msf);
++            ide_atapi_cmd_reply(s, len, max_len);
++        } else {
++            memset(buf, 0, 12);
++            buf[1] = 0x0a;
++            buf[2] = 0x01;
++            buf[3] = 0x01;
++            ide_atapi_cmd_reply(s, 12, max_len);
++        }
+         break;
+     case 2:
+-        len = cdrom_read_toc_raw(total_sectors, buf, msf, start_track);
++        if (s->cue) {
++            len = cdrom_cue_read_toc_raw(s->cue, buf, msf, start_track);
++        } else {
++            len = cdrom_read_toc_raw(total_sectors, buf, msf, start_track);
++        }
+         if (len < 0)
+             goto error_cmd;
+         ide_atapi_cmd_reply(s, len, max_len);
+@@ -1160,12 +1342,16 @@ static void cmd_read_disc_information(IDEState *s, uint8_t* buf)
+     memset(buf, 0, 34);
+     buf[1] = 32;
+     buf[2] = 0xe; /* last session complete, disc finalized */
+-    buf[3] = 1;   /* first track on disc */
++    buf[3] = s->cue ? s->cue->tracks[0].number : 1; /* first track on disc */
+     buf[4] = 1;   /* # of sessions */
+-    buf[5] = 1;   /* first track of last session */
+-    buf[6] = 1;   /* last track of last session */
++    buf[5] = s->cue ? s->cue->tracks[0].number : 1; /* first track of last session */
++    buf[6] = s->cue ? s->cue->tracks[s->cue->nb_tracks - 1].number : 1;
+     buf[7] = 0x20; /* unrestricted use */
+     buf[8] = 0x00; /* CD-ROM or DVD-ROM */
++    if (s->cue) {
++        buf[16] = 0;
++        lba_to_msf(buf + 17, s->cue->total_sectors);
++    }
+     /* 9-10-11: most significant byte corresponding bytes 4-5-6 */
+     /* 12-23: not meaningful for CD-ROM or DVD-ROM */
+     /* 24-31: disc bar code */
+@@ -1234,6 +1420,307 @@ static void cmd_set_speed(IDEState *s, uint8_t* buf)
+     ide_atapi_cmd_ok(s);
+ }
+ 
++static void cmd_read_subchannel(IDEState *s, uint8_t *buf)
++{
++    int msf = (buf[1] >> 1) & 1;
++    int subq = (buf[2] >> 6) & 1;
++    int format = buf[3];
++    int max_len = lduw_be_p(buf + 7);
++    uint32_t cur_lba = 0;
++    uint8_t audio_status = cdrom_audio_get_status(s, &cur_lba);
++    int len = 4;
++
++    memset(buf, 0, 24);
++    buf[0] = 0;
++    buf[1] = audio_status;
++
++    if (!subq) {
++        stw_be_p(buf + 2, 0);
++        ide_atapi_cmd_reply(s, 4, max_len);
++        return;
++    }
++
++    switch (format) {
++    case 0x01: /* CD-ROM Current Position */
++    {
++        const CdromCueTrack *tr = s->cue ? cdrom_cue_find_track(s->cue, cur_lba)
++                                         : NULL;
++        uint8_t control = tr ? tr->control : 0x14;
++        uint8_t track_num = tr ? tr->number : 1;
++        uint8_t index_num = 1;
++        uint32_t rel_lba = cur_lba;
++
++        if (tr) {
++            if (cur_lba < tr->index1_lba) {
++                index_num = 0;
++                rel_lba = tr->index1_lba - cur_lba;
++            } else {
++                index_num = 1;
++                rel_lba = cur_lba - tr->index1_lba;
++            }
++        }
++
++        stw_be_p(buf + 2, 12);
++        buf[4] = 0x01;
++        buf[5] = control;
++        buf[6] = track_num;
++        buf[7] = index_num;
++        if (msf) {
++            buf[8] = 0;
++            lba_to_msf(buf + 9, cur_lba);
++            buf[12] = 0;
++            lba_to_msf_rel(buf + 13, rel_lba);
++        } else {
++            stl_be_p(buf + 8, cur_lba);
++            stl_be_p(buf + 12, rel_lba);
++        }
++        len = 16;
++        break;
++    }
++    case 0x02: /* Media Catalog Number */
++        stw_be_p(buf + 2, 20);
++        buf[4] = 0x02;
++        buf[8] = 0x00; /* MCVAL = 0 (not valid) */
++        len = 24;
++        break;
++    case 0x03: /* Track ISRC */
++        stw_be_p(buf + 2, 20);
++        buf[4] = 0x03;
++        buf[8] = 0x00; /* TCVAL = 0 (not valid) */
++        len = 24;
++        break;
++    default:
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
++        return;
++    }
++
++    ide_atapi_cmd_reply(s, len, max_len);
++}
++
++static void cmd_read_header(IDEState *s, uint8_t *buf)
++{
++    int msf = (buf[1] >> 1) & 1;
++    uint32_t lba = ldl_be_p(buf + 2);
++    int max_len = lduw_be_p(buf + 7);
++    uint64_t total_sectors = s->nb_sectors >> 2;
++    uint8_t mode = 0x01;
++
++    if (lba >= total_sectors) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
++        return;
++    }
++    if (s->cue) {
++        const CdromCueTrack *tr = cdrom_cue_find_track(s->cue, lba);
++        if (tr) {
++            if (tr->mode == CDROM_TRACK_AUDIO) {
++                mode = 0x00;
++            } else if (tr->mode == CDROM_TRACK_MODE2_2048 ||
++                       tr->mode == CDROM_TRACK_MODE2_2336 ||
++                       tr->mode == CDROM_TRACK_MODE2_2352) {
++                mode = 0x02;
++            }
++        }
++    }
++
++    memset(buf, 0, 8);
++    buf[0] = mode;
++    if (msf) {
++        buf[4] = 0;
++        lba_to_msf(buf + 5, lba);
++    } else {
++        stl_be_p(buf + 4, lba);
++    }
++    ide_atapi_cmd_reply(s, 8, max_len);
++}
++
++static void cmd_play_audio(IDEState *s, uint8_t *buf)
++{
++    uint32_t lba = ldl_be_p(buf + 2);
++    uint32_t nb_sectors;
++    int ret;
++
++    if (buf[0] == GPCMD_PLAY_AUDIO_10) {
++        nb_sectors = lduw_be_p(buf + 7);
++    } else {
++        nb_sectors = ldl_be_p(buf + 6);
++    }
++
++    if (nb_sectors == 0) {
++        ide_atapi_cmd_ok(s);
++        return;
++    }
++
++    if (!s->cue) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
++                            ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++        return;
++    }
++
++    ret = cdrom_audio_play(s, lba, lba + nb_sectors);
++    if (ret == -EPERM) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
++                            ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++    } else if (ret < 0) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
++    } else {
++        ide_atapi_cmd_ok(s);
++    }
++}
++
++static void cmd_play_audio_msf(IDEState *s, uint8_t *buf)
++{
++    int start_lba, end_lba;
++    int ret;
++
++    if (buf[3] == 0xff && buf[4] == 0xff && buf[5] == 0xff) {
++        start_lba = s->cd_audio ? (int)s->cd_audio->cur_lba : 0;
++    } else {
++        start_lba = msf_to_lba(buf[3], buf[4], buf[5]);
++    }
++    end_lba = msf_to_lba(buf[6], buf[7], buf[8]);
++
++    if (start_lba < 0) {
++        start_lba = 0;
++    }
++    if (end_lba < start_lba) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
++        return;
++    }
++    if (start_lba == end_lba) {
++        ide_atapi_cmd_ok(s);
++        return;
++    }
++    if (!s->cue) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
++                            ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++        return;
++    }
++
++    ret = cdrom_audio_play(s, (uint32_t)start_lba, (uint32_t)end_lba);
++    if (ret == -EPERM) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
++                            ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++    } else if (ret < 0) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
++    } else {
++        ide_atapi_cmd_ok(s);
++    }
++}
++
++static void cmd_pause_resume(IDEState *s, uint8_t *buf)
++{
++    bool resume = (buf[8] & 1) != 0;
++    if (cdrom_audio_pause_resume(s, resume) < 0) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_CMD_SEQ_ERROR);
++    } else {
++        ide_atapi_cmd_ok(s);
++    }
++}
++
++static void cmd_stop_play_scan(IDEState *s, uint8_t *buf)
++{
++    cdrom_audio_stop(s);
++    ide_atapi_cmd_ok(s);
++}
++
++static void ide_atapi_mode_select_apply(IDEState *s, const uint8_t *data,
++                                        int len)
++{
++    int pos;
++    uint16_t bd_len;
++
++    if (len < 8) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
++        return;
++    }
++
++    bd_len = lduw_be_p(data + 6);
++    pos = 8 + bd_len;
++
++    while (pos + 2 <= len) {
++        uint8_t page_code = data[pos] & 0x3f;
++        uint8_t page_len = data[pos + 1];
++        if (pos + 2 + page_len > len) {
++            break;
++        }
++        if (page_code == MODE_PAGE_AUDIO_CTL && page_len >= 14 && s->cd_audio) {
++            s->cd_audio->port_sel[0] = data[pos + 8] & 0x0f;
++            s->cd_audio->port_vol[0] = data[pos + 9];
++            s->cd_audio->port_sel[1] = data[pos + 10] & 0x0f;
++            s->cd_audio->port_vol[1] = data[pos + 11];
++            s->cd_audio->port_sel[2] = data[pos + 12] & 0x0f;
++            s->cd_audio->port_vol[2] = data[pos + 13];
++            s->cd_audio->port_sel[3] = data[pos + 14] & 0x0f;
++            s->cd_audio->port_vol[3] = data[pos + 15];
++        }
++        pos += 2 + page_len;
++    }
++
++    ide_atapi_cmd_ok(s);
++}
++
++void ide_atapi_mode_select_pio_end(IDEState *s)
++{
++    ide_atapi_mode_select_apply(s, s->io_buffer, s->packet_transfer_size);
++}
++
++static void ide_atapi_mode_select_dma_cb(void *opaque, int ret)
++{
++    IDEState *s = opaque;
++
++    if (ret < 0) {
++        ide_atapi_io_error(s, ret);
++        ide_set_inactive(s, false);
++        return;
++    }
++
++    if (s->bus->dma->ops->rw_buf(s->bus->dma, 0) == 0) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_DATA_PHASE_ERROR);
++        ide_set_inactive(s, false);
++        return;
++    }
++
++    ide_atapi_mode_select_apply(s, s->io_buffer, s->io_buffer_size);
++    ide_set_inactive(s, false);
++}
++
++static void cmd_mode_select(IDEState *s, uint8_t *buf)
++{
++    int param_len = lduw_be_p(buf + 7);
++
++    if (param_len == 0) {
++        ide_atapi_cmd_ok(s);
++        return;
++    }
++    if (param_len > s->io_buffer_total_len) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
++        return;
++    }
++
++    s->lba = -1;
++    s->packet_transfer_size = param_len;
++    s->io_buffer_size = param_len;
++    s->io_buffer_index = 0;
++
++    if (s->atapi_dma) {
++        s->status = READY_STAT | SEEK_STAT | DRQ_STAT;
++        ide_start_dma(s, ide_atapi_mode_select_dma_cb);
++    } else {
++        if (!validate_bcl(s)) {
++            return;
++        }
++        s->nsector = (s->nsector & ~7); /* IO=0, CD=0: host-to-device data */
++        s->lcyl = param_len & 0xff;
++        s->hcyl = (param_len >> 8) & 0xff;
++        s->status = READY_STAT | SEEK_STAT;
++        ide_bus_set_irq(s->bus);
++        if (ide_transfer_start_norecurse(s, s->io_buffer, param_len,
++                                         ide_atapi_mode_select_pio_end)) {
++            ide_atapi_mode_select_pio_end(s);
++        }
++    }
++}
++
+ enum {
+     /*
+      * Only commands flagged as ALLOW_UA are allowed to run under a
+@@ -1277,13 +1764,22 @@ static const struct AtapiCmd {
+     [ 0x25 ] = { cmd_read_cdvd_capacity,            CHECK_READY },
+     [ 0x28 ] = { cmd_read, /* (10) */               CHECK_READY },
+     [ 0x2b ] = { cmd_seek,                          CHECK_READY | NONDATA },
++    [ 0x42 ] = { cmd_read_subchannel,               CHECK_READY },
+     [ 0x43 ] = { cmd_read_toc_pma_atip,             CHECK_READY },
++    [ 0x44 ] = { cmd_read_header,                   CHECK_READY },
++    [ 0x45 ] = { cmd_play_audio, /* (10) */         CHECK_READY | NONDATA },
+     [ 0x46 ] = { cmd_get_configuration,             ALLOW_UA },
++    [ 0x47 ] = { cmd_play_audio_msf,                CHECK_READY | NONDATA },
+     [ 0x4a ] = { cmd_get_event_status_notification, ALLOW_UA },
++    [ 0x4b ] = { cmd_pause_resume,                  CHECK_READY | NONDATA },
++    [ 0x4e ] = { cmd_stop_play_scan,                CHECK_READY | NONDATA },
+     [ 0x51 ] = { cmd_read_disc_information,         CHECK_READY },
++    [ 0x55 ] = { cmd_mode_select, /* (10) */        CONDDATA },
+     [ 0x5a ] = { cmd_mode_sense, /* (10) */         0 },
++    [ 0xa5 ] = { cmd_play_audio, /* (12) */         CHECK_READY | NONDATA },
+     [ 0xa8 ] = { cmd_read, /* (12) */               CHECK_READY },
+     [ 0xad ] = { cmd_read_dvd_structure,            CHECK_READY },
++    [ 0xb9 ] = { cmd_read_cd_msf,                   CHECK_READY | CONDDATA },
+     [ 0xbb ] = { cmd_set_speed,                     NONDATA },
+     [ 0xbd ] = { cmd_mechanism_status,              0 },
+     [ 0xbe ] = { cmd_read_cd,                       CHECK_READY | CONDDATA },
+diff --git a/hw/ide/cdrom-cue.c b/hw/ide/cdrom-cue.c
+new file mode 100644
+index 0000000000..eacca0774e
+--- /dev/null
++++ b/hw/ide/cdrom-cue.c
+@@ -0,0 +1,1052 @@
++/*
++ * QEMU IDE ATAPI CD-ROM CUE/BIN and CD-DA Audio Support
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/cutils.h"
++#include "qemu/error-report.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "qom/object.h"
++#include "ide-internal.h"
++#include "cdrom-cue.h"
++
++static void cue_lba_to_msf(uint8_t *buf, uint32_t lba)
++{
++    lba += 150;
++    buf[0] = (lba / 75) / 60;
++    buf[1] = (lba / 75) % 60;
++    buf[2] = lba % 75;
++}
++
++static bool parse_msf(const char *str, uint32_t *frames_out)
++{
++    unsigned int m, s, f;
++    if (sscanf(str, "%u:%u:%u", &m, &s, &f) != 3) {
++        return false;
++    }
++    if (s >= 60 || f >= 75) {
++        return false;
++    }
++    *frames_out = (m * 60 + s) * 75 + f;
++    return true;
++}
++
++bool cdrom_cue_filename_is_cue(const char *filename)
++{
++    size_t len;
++    if (!filename) {
++        return false;
++    }
++    len = strlen(filename);
++    return len >= 4 && g_ascii_strcasecmp(filename + len - 4, ".cue") == 0;
++}
++
++/*
++ * Resolve a referenced BIN filename relative to the CUE sheet directory.
++ * Falls back to a case-insensitive directory scan for Windows-authored CUEs.
++ */
++static char *resolve_cue_file_path(const char *cue_dir, const char *ref_name)
++{
++    g_autofree char *candidate = NULL;
++    const char *base;
++    GDir *dir;
++    const char *entry;
++
++    if (g_path_is_absolute(ref_name)) {
++        if (access(ref_name, R_OK) == 0) {
++            return g_strdup(ref_name);
++        }
++        base = strrchr(ref_name, '/');
++        if (!base) {
++            base = strrchr(ref_name, '\\');
++        }
++        ref_name = base ? base + 1 : ref_name;
++    } else {
++        /* Handle Windows path separators inside CUE FILE directives */
++        const char *slash = strrchr(ref_name, '\\');
++        if (slash) {
++            ref_name = slash + 1;
++        }
++    }
++
++    candidate = g_build_filename(cue_dir, ref_name, NULL);
++    if (access(candidate, R_OK) == 0) {
++        return g_steal_pointer(&candidate);
++    }
++
++    dir = g_dir_open(cue_dir, 0, NULL);
++    if (!dir) {
++        return NULL;
++    }
++    while ((entry = g_dir_read_name(dir)) != NULL) {
++        if (g_ascii_strcasecmp(entry, ref_name) == 0) {
++            char *found = g_build_filename(cue_dir, entry, NULL);
++            g_dir_close(dir);
++            return found;
++        }
++    }
++    g_dir_close(dir);
++    return NULL;
++}
++
++static bool parse_track_mode(const char *mode_str, CdromTrackMode *mode_out,
++                             int *sector_size, int *data_offset,
++                             uint8_t *control)
++{
++    if (g_ascii_strcasecmp(mode_str, "AUDIO") == 0) {
++        *mode_out = CDROM_TRACK_AUDIO;
++        *sector_size = 2352;
++        *data_offset = 0;
++        *control = 0x10;
++        return true;
++    }
++    if (g_ascii_strcasecmp(mode_str, "MODE1/2048") == 0) {
++        *mode_out = CDROM_TRACK_MODE1_2048;
++        *sector_size = 2048;
++        *data_offset = 0;
++        *control = 0x14;
++        return true;
++    }
++    if (g_ascii_strcasecmp(mode_str, "MODE1/2352") == 0) {
++        *mode_out = CDROM_TRACK_MODE1_2352;
++        *sector_size = 2352;
++        *data_offset = 16;
++        *control = 0x14;
++        return true;
++    }
++    if (g_ascii_strcasecmp(mode_str, "MODE2/2048") == 0) {
++        *mode_out = CDROM_TRACK_MODE2_2048;
++        *sector_size = 2048;
++        *data_offset = 0;
++        *control = 0x14;
++        return true;
++    }
++    if (g_ascii_strcasecmp(mode_str, "MODE2/2336") == 0) {
++        *mode_out = CDROM_TRACK_MODE2_2336;
++        *sector_size = 2336;
++        *data_offset = 8;
++        *control = 0x14;
++        return true;
++    }
++    if (g_ascii_strcasecmp(mode_str, "MODE2/2352") == 0) {
++        *mode_out = CDROM_TRACK_MODE2_2352;
++        *sector_size = 2352;
++        *data_offset = 24;
++        *control = 0x14;
++        return true;
++    }
++    return false;
++}
++
++static char *skip_ws(char *p)
++{
++    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
++        p++;
++    }
++    return p;
++}
++
++static char *next_token(char **pp)
++{
++    char *p = skip_ws(*pp);
++    char *start;
++
++    if (*p == '\0') {
++        *pp = p;
++        return NULL;
++    }
++    if (*p == '"') {
++        p++;
++        start = p;
++        while (*p && *p != '"') {
++            p++;
++        }
++        if (*p == '"') {
++            *p++ = '\0';
++        }
++        *pp = p;
++        return start;
++    }
++    start = p;
++    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
++        p++;
++    }
++    if (*p) {
++        *p++ = '\0';
++    }
++    *pp = p;
++    return start;
++}
++
++CdromCueImage *cdrom_cue_open(const char *cue_path, Error **errp)
++{
++    g_autofree char *contents = NULL;
++    g_autofree char *cue_dir = NULL;
++    gsize length = 0;
++    GError *gerr = NULL;
++    CdromCueImage *img;
++    char **lines;
++    int cur_file_idx = -1;
++    CdromCueTrack *cur_track = NULL;
++    int i;
++
++    if (!g_file_get_contents(cue_path, &contents, &length, &gerr)) {
++        error_setg(errp, "cdrom-cue: cannot read '%s': %s",
++                   cue_path, gerr->message);
++        g_error_free(gerr);
++        return NULL;
++    }
++
++    img = g_new0(CdromCueImage, 1);
++    for (i = 0; i < CDROM_MAX_FILES; i++) {
++        img->files[i].fd = -1;
++    }
++    cue_dir = g_path_get_dirname(cue_path);
++    lines = g_strsplit(contents, "\n", -1);
++
++    for (i = 0; lines[i] != NULL; i++) {
++        char *p = lines[i];
++        char *kw = next_token(&p);
++        if (!kw || kw[0] == '\0' || kw[0] == ';') {
++            continue;
++        }
++
++        if (g_ascii_strcasecmp(kw, "REM") == 0 ||
++            g_ascii_strcasecmp(kw, "CATALOG") == 0 ||
++            g_ascii_strcasecmp(kw, "TITLE") == 0 ||
++            g_ascii_strcasecmp(kw, "PERFORMER") == 0 ||
++            g_ascii_strcasecmp(kw, "SONGWRITER") == 0 ||
++            g_ascii_strcasecmp(kw, "ISRC") == 0 ||
++            g_ascii_strcasecmp(kw, "CDTEXTFILE") == 0) {
++            continue;
++        }
++
++        if (g_ascii_strcasecmp(kw, "FILE") == 0) {
++            char *fname = next_token(&p);
++            char *ftype = next_token(&p);
++            char *full_path;
++            struct stat st;
++            int fd;
++
++            if (!fname || !ftype) {
++                error_setg(errp, "cdrom-cue: malformed FILE directive in '%s'",
++                           cue_path);
++                goto fail;
++            }
++            if (g_ascii_strcasecmp(ftype, "BINARY") != 0) {
++                error_setg(errp,
++                           "cdrom-cue: unsupported FILE type '%s' in '%s' "
++                           "(only BINARY is supported)", ftype, cue_path);
++                goto fail;
++            }
++            if (img->nb_files >= CDROM_MAX_FILES) {
++                error_setg(errp, "cdrom-cue: too many FILE entries in '%s'",
++                           cue_path);
++                goto fail;
++            }
++            full_path = resolve_cue_file_path(cue_dir, fname);
++            if (!full_path) {
++                error_setg(errp, "cdrom-cue: referenced file '%s' not found "
++                           "for '%s'", fname, cue_path);
++                goto fail;
++            }
++            fd = open(full_path, O_RDONLY | O_CLOEXEC);
++            if (fd < 0) {
++                error_setg_errno(errp, errno,
++                                 "cdrom-cue: cannot open '%s'", full_path);
++                g_free(full_path);
++                goto fail;
++            }
++            if (fstat(fd, &st) < 0) {
++                error_setg_errno(errp, errno,
++                                 "cdrom-cue: cannot stat '%s'", full_path);
++                close(fd);
++                g_free(full_path);
++                goto fail;
++            }
++            cur_file_idx = img->nb_files++;
++            img->files[cur_file_idx].fd = fd;
++            img->files[cur_file_idx].size = st.st_size;
++            img->files[cur_file_idx].path = full_path;
++            cur_track = NULL;
++        } else if (g_ascii_strcasecmp(kw, "TRACK") == 0) {
++            char *num_str = next_token(&p);
++            char *mode_str = next_token(&p);
++            unsigned int num;
++            CdromCueTrack *tr;
++
++            if (cur_file_idx < 0) {
++                error_setg(errp, "cdrom-cue: TRACK before FILE in '%s'",
++                           cue_path);
++                goto fail;
++            }
++            if (!num_str || !mode_str || sscanf(num_str, "%u", &num) != 1 ||
++                num < 1 || num > 99) {
++                error_setg(errp, "cdrom-cue: invalid TRACK in '%s'", cue_path);
++                goto fail;
++            }
++            if (img->nb_tracks >= CDROM_MAX_TRACKS) {
++                error_setg(errp, "cdrom-cue: too many tracks in '%s'",
++                           cue_path);
++                goto fail;
++            }
++            tr = &img->tracks[img->nb_tracks++];
++            tr->number = (uint8_t)num;
++            tr->file_idx = cur_file_idx;
++            if (!parse_track_mode(mode_str, &tr->mode, &tr->sector_size,
++                                  &tr->data_offset, &tr->control)) {
++                error_setg(errp, "cdrom-cue: unsupported track mode '%s'",
++                           mode_str);
++                goto fail;
++            }
++            cur_track = tr;
++        } else if (g_ascii_strcasecmp(kw, "FLAGS") == 0 && cur_track) {
++            char *fl;
++            while ((fl = next_token(&p)) != NULL) {
++                if (g_ascii_strcasecmp(fl, "PRE") == 0) {
++                    cur_track->control |= 0x01;
++                } else if (g_ascii_strcasecmp(fl, "DCP") == 0) {
++                    cur_track->control |= 0x02;
++                } else if (g_ascii_strcasecmp(fl, "4CH") == 0) {
++                    cur_track->control |= 0x08;
++                }
++            }
++        } else if (g_ascii_strcasecmp(kw, "PREGAP") == 0 && cur_track) {
++            char *msf_str = next_token(&p);
++            uint32_t frames;
++            if (msf_str && parse_msf(msf_str, &frames)) {
++                cur_track->pregap_sectors = frames;
++            }
++        } else if (g_ascii_strcasecmp(kw, "POSTGAP") == 0 && cur_track) {
++            char *msf_str = next_token(&p);
++            uint32_t frames;
++            if (msf_str && parse_msf(msf_str, &frames)) {
++                cur_track->postgap_sectors = frames;
++            }
++        } else if (g_ascii_strcasecmp(kw, "INDEX") == 0 && cur_track) {
++            char *idx_str = next_token(&p);
++            char *msf_str = next_token(&p);
++            unsigned int idx_num;
++            uint32_t frames;
++
++            if (!idx_str || !msf_str ||
++                sscanf(idx_str, "%u", &idx_num) != 1 ||
++                !parse_msf(msf_str, &frames)) {
++                continue;
++            }
++            if (idx_num == 0) {
++                cur_track->has_index0 = true;
++                cur_track->file_index0_frame = frames;
++            } else if (idx_num == 1) {
++                cur_track->has_index1 = true;
++                cur_track->file_index1_frame = frames;
++                if (!cur_track->has_index0) {
++                    cur_track->file_index0_frame = frames;
++                }
++            }
++        }
++    }
++
++    g_strfreev(lines);
++    lines = NULL;
++
++    if (img->nb_tracks == 0) {
++        error_setg(errp, "cdrom-cue: no tracks found in '%s'", cue_path);
++        goto fail;
++    }
++
++    /* Compute per-file byte offsets and sequential disc LBAs */
++    uint32_t cur_lba = 0;
++    for (i = 0; i < img->nb_tracks; i++) {
++        CdromCueTrack *tr = &img->tracks[i];
++        uint32_t first_frame;
++        uint32_t file_pregap;
++        uint32_t file_sectors;
++
++        if (!tr->has_index1) {
++            tr->file_index1_frame = tr->file_index0_frame;
++            tr->has_index1 = true;
++        }
++        first_frame = tr->has_index0 ? tr->file_index0_frame
++                                     : tr->file_index1_frame;
++        if (i > 0 && img->tracks[i - 1].file_idx == tr->file_idx) {
++            CdromCueTrack *prev = &img->tracks[i - 1];
++            uint32_t prev_first = prev->has_index0 ? prev->file_index0_frame
++                                                   : prev->file_index1_frame;
++            if (first_frame < prev_first) {
++                error_setg(errp, "cdrom-cue: non-monotonic track index in '%s'",
++                           cue_path);
++                goto fail;
++            }
++            tr->file_index0_offset = prev->file_index0_offset +
++                (int64_t)(first_frame - prev_first) * prev->sector_size;
++        } else {
++            tr->file_index0_offset = (int64_t)first_frame * tr->sector_size;
++        }
++
++        file_pregap = (tr->has_index0 &&
++                       tr->file_index1_frame >= tr->file_index0_frame)
++                          ? (tr->file_index1_frame - tr->file_index0_frame)
++                          : 0;
++
++        tr->start_lba = cur_lba;
++        tr->index0_lba = cur_lba + tr->pregap_sectors;
++        tr->index1_lba = tr->index0_lba + file_pregap;
++
++        if (i + 1 < img->nb_tracks &&
++            img->tracks[i + 1].file_idx == tr->file_idx) {
++            CdromCueTrack *next = &img->tracks[i + 1];
++            uint32_t next_first = next->has_index0 ? next->file_index0_frame
++                                                   : next->file_index1_frame;
++            if (next_first < first_frame) {
++                error_setg(errp, "cdrom-cue: track overlap in '%s'", cue_path);
++                goto fail;
++            }
++            file_sectors = next_first - first_frame;
++        } else {
++            int64_t fsize = img->files[tr->file_idx].size;
++            if (fsize <= tr->file_index0_offset) {
++                file_sectors = 0;
++            } else {
++                file_sectors = (uint32_t)((fsize - tr->file_index0_offset) /
++                                          tr->sector_size);
++            }
++        }
++
++        cur_lba = tr->index0_lba + file_sectors + tr->postgap_sectors;
++        tr->end_lba = cur_lba;
++    }
++
++    img->total_sectors = cur_lba;
++    if (img->total_sectors == 0) {
++        error_setg(errp, "cdrom-cue: empty disc in '%s'", cue_path);
++        goto fail;
++    }
++
++    return img;
++
++fail:
++    if (lines) {
++        g_strfreev(lines);
++    }
++    cdrom_cue_close(img);
++    return NULL;
++}
++
++void cdrom_cue_close(CdromCueImage *img)
++{
++    int i;
++    if (!img) {
++        return;
++    }
++    for (i = 0; i < img->nb_files; i++) {
++        if (img->files[i].fd >= 0) {
++            close(img->files[i].fd);
++        }
++        g_free(img->files[i].path);
++    }
++    g_free(img);
++}
++
++const CdromCueTrack *cdrom_cue_find_track(const CdromCueImage *img,
++                                          uint32_t lba)
++{
++    int i;
++    if (!img) {
++        return NULL;
++    }
++    for (i = 0; i < img->nb_tracks; i++) {
++        if (lba >= img->tracks[i].start_lba && lba < img->tracks[i].end_lba) {
++            return &img->tracks[i];
++        }
++    }
++    return NULL;
++}
++
++bool cdrom_cue_lba_is_audio(const CdromCueImage *img, uint32_t lba)
++{
++    const CdromCueTrack *tr = cdrom_cue_find_track(img, lba);
++    return tr != NULL && tr->mode == CDROM_TRACK_AUDIO;
++}
++
++static int pread_full(int fd, uint8_t *buf, size_t count, int64_t offset)
++{
++    size_t done = 0;
++    while (done < count) {
++        ssize_t r = pread(fd, buf + done, count - done, offset + done);
++        if (r < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            return -errno;
++        }
++        if (r == 0) {
++            memset(buf + done, 0, count - done);
++            return 0;
++        }
++        done += r;
++    }
++    return 0;
++}
++
++int cdrom_cue_read_data_sector(const CdromCueImage *img, uint32_t lba,
++                               uint8_t *buf)
++{
++    const CdromCueTrack *tr = cdrom_cue_find_track(img, lba);
++    uint32_t file_end_lba;
++    int64_t offset;
++
++    if (!tr || tr->mode == CDROM_TRACK_AUDIO) {
++        return -EINVAL;
++    }
++    file_end_lba = tr->end_lba - tr->postgap_sectors;
++    if (lba < tr->index0_lba || lba >= file_end_lba) {
++        memset(buf, 0, CDROM_COOKED_SECTOR_SIZE);
++        return 0;
++    }
++
++    offset = tr->file_index0_offset +
++             (int64_t)(lba - tr->index0_lba) * tr->sector_size +
++             tr->data_offset;
++    return pread_full(img->files[tr->file_idx].fd, buf,
++                      CDROM_COOKED_SECTOR_SIZE, offset);
++}
++
++static void synthesize_mode1_raw(uint8_t *buf, uint32_t lba,
++                                 const uint8_t *data2048)
++{
++    buf[0] = 0x00;
++    memset(buf + 1, 0xff, 10);
++    buf[11] = 0x00;
++    cue_lba_to_msf(buf + 12, lba);
++    buf[15] = 0x01;
++    memcpy(buf + 16, data2048, CDROM_COOKED_SECTOR_SIZE);
++    memset(buf + 16 + CDROM_COOKED_SECTOR_SIZE, 0, 288);
++}
++
++int cdrom_cue_read_raw_sector(const CdromCueImage *img, uint32_t lba,
++                              uint8_t *buf)
++{
++    const CdromCueTrack *tr = cdrom_cue_find_track(img, lba);
++    uint32_t file_end_lba;
++    int64_t offset;
++
++    if (!tr) {
++        return -EINVAL;
++    }
++    file_end_lba = tr->end_lba - tr->postgap_sectors;
++    if (lba < tr->index0_lba || lba >= file_end_lba) {
++        memset(buf, 0, CDROM_RAW_SECTOR_SIZE);
++        return 0;
++    }
++
++    offset = tr->file_index0_offset +
++             (int64_t)(lba - tr->index0_lba) * tr->sector_size;
++
++    if (tr->sector_size == CDROM_RAW_SECTOR_SIZE) {
++        return pread_full(img->files[tr->file_idx].fd, buf,
++                          CDROM_RAW_SECTOR_SIZE, offset);
++    }
++
++    if (tr->sector_size == CDROM_COOKED_SECTOR_SIZE) {
++        uint8_t tmp[CDROM_COOKED_SECTOR_SIZE];
++        int ret = pread_full(img->files[tr->file_idx].fd, tmp,
++                             CDROM_COOKED_SECTOR_SIZE, offset);
++        if (ret < 0) {
++            return ret;
++        }
++        synthesize_mode1_raw(buf, lba, tmp);
++        return 0;
++    }
++
++    if (tr->sector_size == 2336) {
++        /* MODE2/2336: prepend 12-byte sync + 4-byte mode2 header */
++        buf[0] = 0x00;
++        memset(buf + 1, 0xff, 10);
++        buf[11] = 0x00;
++        cue_lba_to_msf(buf + 12, lba);
++        buf[15] = 0x02;
++        return pread_full(img->files[tr->file_idx].fd, buf + 16, 2336, offset);
++    }
++
++    return -EINVAL;
++}
++
++/* Format 0: standard TOC */
++int cdrom_cue_read_toc(const CdromCueImage *img, uint8_t *buf, int msf,
++                       int start_track)
++{
++    uint8_t *q;
++    int i, len;
++    uint8_t first_track = img->tracks[0].number;
++    uint8_t last_track = img->tracks[img->nb_tracks - 1].number;
++
++    if (start_track > last_track && start_track != 0xaa) {
++        return -1;
++    }
++
++    q = buf + 2;
++    *q++ = first_track;
++    *q++ = last_track;
++
++    if (start_track != 0xaa) {
++        for (i = 0; i < img->nb_tracks; i++) {
++            const CdromCueTrack *tr = &img->tracks[i];
++            if (tr->number < start_track) {
++                continue;
++            }
++            *q++ = 0;           /* reserved */
++            *q++ = tr->control; /* ADR, control */
++            *q++ = tr->number;  /* track number */
++            *q++ = 0;           /* reserved */
++            if (msf) {
++                *q++ = 0;
++                cue_lba_to_msf(q, tr->index1_lba);
++                q += 3;
++            } else {
++                stl_be_p(q, tr->index1_lba);
++                q += 4;
++            }
++        }
++    }
++
++    /* Lead-out track (0xAA) */
++    *q++ = 0;
++    *q++ = img->tracks[img->nb_tracks - 1].control;
++    *q++ = 0xaa;
++    *q++ = 0;
++    if (msf) {
++        *q++ = 0;
++        cue_lba_to_msf(q, img->total_sectors);
++        q += 3;
++    } else {
++        stl_be_p(q, img->total_sectors);
++        q += 4;
++    }
++
++    len = q - buf;
++    stw_be_p(buf, len - 2);
++    return len;
++}
++
++/* Format 1: Session Information */
++int cdrom_cue_read_toc_session(const CdromCueImage *img, uint8_t *buf, int msf)
++{
++    const CdromCueTrack *first = &img->tracks[0];
++    uint8_t *q = buf + 2;
++
++    *q++ = 1; /* first session */
++    *q++ = 1; /* last session */
++    *q++ = 0;
++    *q++ = first->control;
++    *q++ = first->number;
++    *q++ = 0;
++    if (msf) {
++        *q++ = 0;
++        cue_lba_to_msf(q, first->index1_lba);
++        q += 3;
++    } else {
++        stl_be_p(q, first->index1_lba);
++        q += 4;
++    }
++    stw_be_p(buf, (q - buf) - 2);
++    return q - buf;
++}
++
++/* Format 2: Full TOC (Raw Q-subchannel descriptors) */
++int cdrom_cue_read_toc_raw(const CdromCueImage *img, uint8_t *buf, int msf,
++                           int session_num)
++{
++    uint8_t *q;
++    int i, len;
++    const CdromCueTrack *first = &img->tracks[0];
++    const CdromCueTrack *last = &img->tracks[img->nb_tracks - 1];
++    uint8_t disc_type = 0x00;
++
++    if (session_num > 1) {
++        return -1;
++    }
++    if (first->mode == CDROM_TRACK_MODE2_2352 ||
++        first->mode == CDROM_TRACK_MODE2_2336 ||
++        first->mode == CDROM_TRACK_MODE2_2048) {
++        disc_type = 0x20; /* CD-ROM XA */
++    }
++
++    q = buf + 2;
++    *q++ = 1; /* first session */
++    *q++ = 1; /* last session */
++
++    /* POINT 0xA0: first track number & disc type */
++    *q++ = 1;
++    *q++ = first->control;
++    *q++ = 0;
++    *q++ = 0xa0;
++    *q++ = 0; *q++ = 0; *q++ = 0;
++    *q++ = 0;
++    *q++ = first->number;
++    *q++ = disc_type;
++    *q++ = 0x00;
++
++    /* POINT 0xA1: last track number */
++    *q++ = 1;
++    *q++ = last->control;
++    *q++ = 0;
++    *q++ = 0xa1;
++    *q++ = 0; *q++ = 0; *q++ = 0;
++    *q++ = 0;
++    *q++ = last->number;
++    *q++ = 0x00;
++    *q++ = 0x00;
++
++    /* POINT 0xA2: lead-out position */
++    *q++ = 1;
++    *q++ = last->control;
++    *q++ = 0;
++    *q++ = 0xa2;
++    *q++ = 0; *q++ = 0; *q++ = 0;
++    if (msf) {
++        *q++ = 0;
++        cue_lba_to_msf(q, img->total_sectors);
++        q += 3;
++    } else {
++        stl_be_p(q, img->total_sectors);
++        q += 4;
++    }
++
++    /* Per-track descriptors */
++    for (i = 0; i < img->nb_tracks; i++) {
++        const CdromCueTrack *tr = &img->tracks[i];
++        *q++ = 1;
++        *q++ = tr->control;
++        *q++ = 0;
++        *q++ = tr->number;
++        *q++ = 0; *q++ = 0; *q++ = 0;
++        if (msf) {
++            *q++ = 0;
++            cue_lba_to_msf(q, tr->index1_lba);
++            q += 3;
++        } else {
++            stl_be_p(q, tr->index1_lba);
++            q += 4;
++        }
++    }
++
++    len = q - buf;
++    stw_be_p(buf, len - 2);
++    return len;
++}
++
++/* =========================================================================
++ * Analog CD-DA Audio Playback Engine (PLAY AUDIO -> QEMU AudioBackend)
++ * ========================================================================= */
++
++static AudioBackend *cdrom_audio_resolve_be(IDEState *s)
++{
++    CdromAudioState *a = s->cd_audio;
++    if (!a) {
++        return NULL;
++    }
++    if (a->audio_be) {
++        return a->audio_be;
++    }
++    /* Auto-attach if the VM has a single configured -audiodev (e.g. pw0) */
++    Object *obj = object_resolve_path_type("", TYPE_AUDIO_BACKEND, NULL);
++    if (obj) {
++        a->audio_be = AUDIO_BACKEND(obj);
++        return a->audio_be;
++    }
++    return NULL;
++}
++
++static void cdrom_audio_mix_and_scale(const CdromAudioState *a,
++                                      const uint8_t *src, uint8_t *dst,
++                                      size_t bytes)
++{
++    size_t frames = bytes / 4;
++    size_t i;
++    uint8_t sel_l = a->port_sel[0] & 0x0f;
++    uint8_t sel_r = a->port_sel[1] & 0x0f;
++    uint32_t vol_l = a->port_vol[0];
++    uint32_t vol_r = a->port_vol[1];
++
++    /* Fast path: default stereo routing at full volume */
++    if (sel_l == 0x01 && sel_r == 0x02 && vol_l == 0xff && vol_r == 0xff) {
++        memcpy(dst, src, frames * 4);
++        return;
++    }
++
++    for (i = 0; i < frames; i++) {
++        int16_t in_l = (int16_t)lduw_le_p(src + i * 4);
++        int16_t in_r = (int16_t)lduw_le_p(src + i * 4 + 2);
++        int32_t out_l = 0, out_r = 0;
++
++        if (sel_l & 0x01) {
++            out_l += in_l;
++        }
++        if (sel_l & 0x02) {
++            out_l += in_r;
++        }
++        if (sel_r & 0x01) {
++            out_r += in_l;
++        }
++        if (sel_r & 0x02) {
++            out_r += in_r;
++        }
++
++        out_l = (out_l * (int32_t)vol_l) / 255;
++        out_r = (out_r * (int32_t)vol_r) / 255;
++
++        if (out_l > 32767) {
++            out_l = 32767;
++        } else if (out_l < -32768) {
++            out_l = -32768;
++        }
++        if (out_r > 32767) {
++            out_r = 32767;
++        } else if (out_r < -32768) {
++            out_r = -32768;
++        }
++
++        stw_le_p(dst + i * 4, (uint16_t)(int16_t)out_l);
++        stw_le_p(dst + i * 4 + 2, (uint16_t)(int16_t)out_r);
++    }
++}
++
++static void cdrom_audio_cb(void *opaque, int free_bytes)
++{
++    IDEState *s = opaque;
++    CdromAudioState *a = s->cd_audio;
++    uint8_t mix_buf[CDROM_RAW_SECTOR_SIZE];
++
++    if (!a || !s->cue || a->status != CDROM_AUDIO_PLAYING) {
++        if (a && a->audio_be && a->voice) {
++            audio_be_set_active_out(a->audio_be, a->voice, 0);
++        }
++        return;
++    }
++
++    while (free_bytes >= 4) {
++        size_t avail, chunk, written;
++
++        if (a->cur_lba >= a->end_lba) {
++            a->status = CDROM_AUDIO_COMPLETED;
++            audio_be_set_active_out(a->audio_be, a->voice, 0);
++            break;
++        }
++
++        if (a->cached_lba != a->cur_lba) {
++            if (!cdrom_cue_lba_is_audio(s->cue, a->cur_lba) ||
++                cdrom_cue_read_raw_sector(s->cue, a->cur_lba,
++                                          a->sector_buf) < 0) {
++                memset(a->sector_buf, 0, CDROM_RAW_SECTOR_SIZE);
++            }
++            a->cached_lba = a->cur_lba;
++        }
++
++        avail = CDROM_RAW_SECTOR_SIZE - a->sector_offset;
++        chunk = MIN((size_t)free_bytes, avail);
++        chunk &= ~(size_t)3; /* align to 16-bit stereo frame (4 bytes) */
++        if (chunk == 0) {
++            break;
++        }
++
++        cdrom_audio_mix_and_scale(a, a->sector_buf + a->sector_offset,
++                                  mix_buf, chunk);
++        written = audio_be_write(a->audio_be, a->voice, mix_buf, chunk);
++        if (written == 0) {
++            break;
++        }
++
++        a->sector_offset += written;
++        free_bytes -= written;
++
++        if (a->sector_offset >= CDROM_RAW_SECTOR_SIZE) {
++            a->sector_offset = 0;
++            a->cur_lba++;
++        }
++    }
++}
++
++void cdrom_audio_init(IDEState *s, AudioBackend *be)
++{
++    CdromAudioState *a;
++    if (s->cd_audio) {
++        return;
++    }
++    a = g_new0(CdromAudioState, 1);
++    a->audio_be = be;
++    a->status = CDROM_AUDIO_NO_STATUS;
++    a->cached_lba = UINT32_MAX;
++    /* Default CD Audio Control Page (0x0E): ch0->L, ch1->R, full volume */
++    a->port_sel[0] = 0x01;
++    a->port_vol[0] = 0xff;
++    a->port_sel[1] = 0x02;
++    a->port_vol[1] = 0xff;
++    a->port_sel[2] = 0x00;
++    a->port_vol[2] = 0x00;
++    a->port_sel[3] = 0x00;
++    a->port_vol[3] = 0x00;
++    s->cd_audio = a;
++}
++
++void cdrom_audio_cleanup(IDEState *s)
++{
++    CdromAudioState *a = s->cd_audio;
++    if (!a) {
++        return;
++    }
++    if (a->voice && a->audio_be) {
++        audio_be_set_active_out(a->audio_be, a->voice, 0);
++        audio_be_close_out(a->audio_be, a->voice);
++    }
++    g_free(a);
++    s->cd_audio = NULL;
++}
++
++static void cdrom_audio_ensure_voice(IDEState *s)
++{
++    CdromAudioState *a = s->cd_audio;
++    AudioBackend *be;
++    struct audsettings as = {
++        .freq = 44100,
++        .nchannels = 2,
++        .fmt = AUDIO_FORMAT_S16,
++        .big_endian = false, /* CD-DA is always little-endian */
++    };
++
++    if (!a || a->voice) {
++        return;
++    }
++    be = cdrom_audio_resolve_be(s);
++    if (!be) {
++        return;
++    }
++    a->voice = audio_be_open_out(be, NULL, "ide-cd.audio", s,
++                                 cdrom_audio_cb, &as);
++}
++
++int cdrom_audio_play(IDEState *s, uint32_t start_lba, uint32_t end_lba)
++{
++    CdromAudioState *a = s->cd_audio;
++    if (!a || !s->cue) {
++        return -EINVAL;
++    }
++    if (start_lba >= s->cue->total_sectors || start_lba > end_lba) {
++        return -EINVAL;
++    }
++    if (end_lba > s->cue->total_sectors) {
++        end_lba = s->cue->total_sectors;
++    }
++    if (start_lba == end_lba) {
++        return 0;
++    }
++    if (!cdrom_cue_lba_is_audio(s->cue, start_lba)) {
++        return -EPERM; /* data track */
++    }
++
++    cdrom_audio_ensure_voice(s);
++    a->cur_lba = start_lba;
++    a->end_lba = end_lba;
++    a->sector_offset = 0;
++    a->cached_lba = UINT32_MAX;
++    a->status = CDROM_AUDIO_PLAYING;
++    a->fallback_start_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    a->fallback_start_lba = start_lba;
++
++    if (a->voice && a->audio_be) {
++        audio_be_set_active_out(a->audio_be, a->voice, 1);
++    }
++    return 0;
++}
++
++static void cdrom_audio_update_fallback(CdromAudioState *a)
++{
++    if (!a || a->voice || a->status != CDROM_AUDIO_PLAYING) {
++        return;
++    }
++    int64_t elapsed_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) -
++                         a->fallback_start_ns;
++    if (elapsed_ns < 0) {
++        elapsed_ns = 0;
++    }
++    uint64_t elapsed_frames = (uint64_t)elapsed_ns * CDROM_FRAMES_PER_SEC /
++                              NANOSECONDS_PER_SECOND;
++    if (a->fallback_start_lba + elapsed_frames >= a->end_lba) {
++        a->cur_lba = a->end_lba;
++        a->status = CDROM_AUDIO_COMPLETED;
++    } else {
++        a->cur_lba = a->fallback_start_lba + (uint32_t)elapsed_frames;
++    }
++}
++
++int cdrom_audio_pause_resume(IDEState *s, bool resume)
++{
++    CdromAudioState *a = s->cd_audio;
++    if (!a) {
++        return -EINVAL;
++    }
++    cdrom_audio_update_fallback(a);
++
++    if (!resume) {
++        if (a->status == CDROM_AUDIO_PLAYING) {
++            a->status = CDROM_AUDIO_PAUSED;
++            if (a->voice && a->audio_be) {
++                audio_be_set_active_out(a->audio_be, a->voice, 0);
++            }
++            return 0;
++        }
++        return -EINVAL;
++    } else {
++        if (a->status == CDROM_AUDIO_PAUSED) {
++            a->status = CDROM_AUDIO_PLAYING;
++            a->fallback_start_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++            a->fallback_start_lba = a->cur_lba;
++            if (a->voice && a->audio_be) {
++                audio_be_set_active_out(a->audio_be, a->voice, 1);
++            }
++            return 0;
++        }
++        return -EINVAL;
++    }
++}
++
++void cdrom_audio_stop(IDEState *s)
++{
++    CdromAudioState *a = s->cd_audio;
++    if (!a) {
++        return;
++    }
++    if (a->voice && a->audio_be) {
++        audio_be_set_active_out(a->audio_be, a->voice, 0);
++    }
++    if (a->status == CDROM_AUDIO_PLAYING || a->status == CDROM_AUDIO_PAUSED) {
++        a->status = CDROM_AUDIO_NO_STATUS;
++    }
++}
++
++uint8_t cdrom_audio_get_status(IDEState *s, uint32_t *cur_lba)
++{
++    CdromAudioState *a = s->cd_audio;
++    uint8_t st;
++
++    if (!a) {
++        if (cur_lba) {
++            *cur_lba = 0;
++        }
++        return CDROM_AUDIO_NO_STATUS;
++    }
++    cdrom_audio_update_fallback(a);
++    st = a->status;
++    if (cur_lba) {
++        *cur_lba = a->cur_lba;
++    }
++    /* MMC-3: COMPLETED (0x13) is reported once, then transitions to NO_STATUS */
++    if (a->status == CDROM_AUDIO_COMPLETED) {
++        a->status = CDROM_AUDIO_NO_STATUS;
++    }
++    return st;
++}
+diff --git a/hw/ide/cdrom-cue.h b/hw/ide/cdrom-cue.h
+new file mode 100644
+index 0000000000..65a6ac4060
+--- /dev/null
++++ b/hw/ide/cdrom-cue.h
+@@ -0,0 +1,112 @@
++/*
++ * QEMU IDE ATAPI CD-ROM CUE/BIN and CD-DA Audio Support
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef HW_IDE_CDROM_CUE_H
++#define HW_IDE_CDROM_CUE_H
++
++#include "qemu/osdep.h"
++#include "qemu/audio.h"
++
++#define CDROM_MAX_TRACKS         99
++#define CDROM_MAX_FILES          99
++#define CDROM_RAW_SECTOR_SIZE    2352
++#define CDROM_COOKED_SECTOR_SIZE 2048
++#define CDROM_FRAMES_PER_SEC     75
++
++/* MMC-3 Audio Status codes (Table 342) */
++#define CDROM_AUDIO_INVALID      0x00
++#define CDROM_AUDIO_PLAYING      0x11
++#define CDROM_AUDIO_PAUSED       0x12
++#define CDROM_AUDIO_COMPLETED    0x13
++#define CDROM_AUDIO_ERROR        0x14
++#define CDROM_AUDIO_NO_STATUS    0x15
++
++typedef enum CdromTrackMode {
++    CDROM_TRACK_AUDIO = 0,
++    CDROM_TRACK_MODE1_2048,
++    CDROM_TRACK_MODE1_2352,
++    CDROM_TRACK_MODE2_2048,
++    CDROM_TRACK_MODE2_2336,
++    CDROM_TRACK_MODE2_2352,
++} CdromTrackMode;
++
++typedef struct CdromCueFile {
++    int fd;
++    int64_t size;
++    char *path;
++} CdromCueFile;
++
++typedef struct CdromCueTrack {
++    uint8_t number;
++    uint8_t control;       /* ADR (upper nibble = 1) | Control (lower nibble) */
++    CdromTrackMode mode;
++    int sector_size;       /* 2048, 2336, or 2352 bytes in backing file */
++    int data_offset;       /* offset of 2048-byte user data inside sector */
++    int file_idx;
++    bool has_index0;
++    bool has_index1;
++    uint32_t file_index0_frame;
++    uint32_t file_index1_frame;
++    int64_t file_index0_offset;
++    uint32_t pregap_sectors;  /* virtual zero sectors from PREGAP */
++    uint32_t postgap_sectors; /* virtual zero sectors from POSTGAP */
++    uint32_t start_lba;       /* disc LBA of track start (incl. PREGAP) */
++    uint32_t index0_lba;      /* disc LBA of INDEX 00 in backing file */
++    uint32_t index1_lba;      /* disc LBA of INDEX 01 (TOC start) */
++    uint32_t end_lba;         /* exclusive disc LBA of track end */
++} CdromCueTrack;
++
++typedef struct CdromCueImage {
++    CdromCueFile files[CDROM_MAX_FILES];
++    int nb_files;
++    CdromCueTrack tracks[CDROM_MAX_TRACKS];
++    int nb_tracks;
++    uint32_t total_sectors;
++} CdromCueImage;
++
++typedef struct CdromAudioState {
++    AudioBackend *audio_be;
++    SWVoiceOut *voice;
++    uint8_t status;
++    uint32_t cur_lba;
++    uint32_t end_lba;
++    uint32_t sector_offset;
++    uint32_t cached_lba;
++    uint8_t sector_buf[CDROM_RAW_SECTOR_SIZE];
++    uint8_t port_sel[4];
++    uint8_t port_vol[4];
++    int64_t fallback_start_ns;
++    uint32_t fallback_start_lba;
++} CdromAudioState;
++
++typedef struct IDEState IDEState;
++
++bool cdrom_cue_filename_is_cue(const char *filename);
++CdromCueImage *cdrom_cue_open(const char *cue_path, Error **errp);
++void cdrom_cue_close(CdromCueImage *img);
++
++const CdromCueTrack *cdrom_cue_find_track(const CdromCueImage *img,
++                                          uint32_t lba);
++bool cdrom_cue_lba_is_audio(const CdromCueImage *img, uint32_t lba);
++int cdrom_cue_read_data_sector(const CdromCueImage *img, uint32_t lba,
++                               uint8_t *buf);
++int cdrom_cue_read_raw_sector(const CdromCueImage *img, uint32_t lba,
++                              uint8_t *buf);
++
++int cdrom_cue_read_toc(const CdromCueImage *img, uint8_t *buf, int msf,
++                       int start_track);
++int cdrom_cue_read_toc_session(const CdromCueImage *img, uint8_t *buf, int msf);
++int cdrom_cue_read_toc_raw(const CdromCueImage *img, uint8_t *buf, int msf,
++                           int session_num);
++
++void cdrom_audio_init(IDEState *s, AudioBackend *be);
++void cdrom_audio_cleanup(IDEState *s);
++int cdrom_audio_play(IDEState *s, uint32_t start_lba, uint32_t end_lba);
++int cdrom_audio_pause_resume(IDEState *s, bool resume);
++void cdrom_audio_stop(IDEState *s);
++uint8_t cdrom_audio_get_status(IDEState *s, uint32_t *cur_lba);
++
++#endif /* HW_IDE_CDROM_CUE_H */
+diff --git a/hw/ide/core.c b/hw/ide/core.c
+index 06e6bb6067..777fc7625e 100644
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -41,7 +41,9 @@
+ #include "qemu/cutils.h"
+ #include "system/replay.h"
+ #include "system/runstate.h"
++#include "block/block_int.h"
+ #include "ide-internal.h"
++#include "cdrom-cue.h"
+ #include "trace.h"
+ 
+ /* These values were based on a Seagate ST3500418AS but have been modified
+@@ -1204,6 +1206,50 @@ static void ide_cfata_metadata_write(IDEState *s)
+                                     s->nsector << 9), 0x200 - 2));
+ }
+ 
++static const char *ide_cd_get_filename(IDEState *s)
++{
++    BlockDriverState *bs = blk_bs(s->blk);
++    if (!bs) {
++        return NULL;
++    }
++    if (bs->exact_filename[0]) {
++        return bs->exact_filename;
++    }
++    if (bs->file && bs->file->bs) {
++        if (bs->file->bs->exact_filename[0]) {
++            return bs->file->bs->exact_filename;
++        }
++        if (bs->file->bs->filename[0]) {
++            return bs->file->bs->filename;
++        }
++    }
++    return bs->filename[0] ? bs->filename : NULL;
++}
++
++static void ide_cd_refresh_cue(IDEState *s, Error **errp)
++{
++    const char *fname;
++
++    cdrom_audio_stop(s);
++    cdrom_cue_close(s->cue);
++    s->cue = NULL;
++
++    if (!blk_is_inserted(s->blk)) {
++        return;
++    }
++
++    fname = ide_cd_get_filename(s);
++    if (cdrom_cue_filename_is_cue(fname)) {
++        Error *local_err = NULL;
++        s->cue = cdrom_cue_open(fname, &local_err);
++        if (s->cue) {
++            s->nb_sectors = (int64_t)s->cue->total_sectors * 4;
++        } else if (local_err) {
++            warn_report_err(local_err);
++        }
++    }
++}
++
+ /* called when the inserted state of the media has changed */
+ static void ide_cd_change_cb(void *opaque, bool load, Error **errp)
+ {
+@@ -1213,6 +1259,13 @@ static void ide_cd_change_cb(void *opaque, bool load, Error **errp)
+     s->tray_open = !load;
+     blk_get_geometry(s->blk, &nb_sectors);
+     s->nb_sectors = nb_sectors;
++    if (load) {
++        ide_cd_refresh_cue(s, errp);
++    } else {
++        cdrom_audio_stop(s);
++        cdrom_cue_close(s->cue);
++        s->cue = NULL;
++    }
+ 
+     /*
+      * First indicate to the guest that a CD has been removed.  That's
+@@ -1369,6 +1422,7 @@ static void ide_reset(IDEState *s, IDEResetKind kind)
+         blk_aio_cancel(s->pio_aiocb);
+         s->pio_aiocb = NULL;
+     }
++    cdrom_audio_stop(s);
+ 
+     if (kind == IDE_RESET_HARDWARE || s->reset_reverts) {
+         s->reset_reverts = false;
+@@ -2410,7 +2464,8 @@ void ide_ctrl_write(void *opaque, uint32_t addr, uint32_t val)
+ static bool ide_is_pio_out(IDEState *s)
+ {
+     if (s->end_transfer_func == ide_sector_write ||
+-        s->end_transfer_func == ide_atapi_cmd) {
++        s->end_transfer_func == ide_atapi_cmd ||
++        s->end_transfer_func == ide_atapi_mode_select_pio_end) {
+         return false;
+     } else if (s->end_transfer_func == ide_sector_read ||
+                s->end_transfer_func == ide_transfer_stop ||
+@@ -2653,6 +2708,8 @@ int ide_init_drive(IDEState *s, IDEDevice *dev, IDEDriveKind kind, Error **errp)
+     s->smart_selftest_count = 0;
+     if (kind == IDE_CD) {
+         blk_set_dev_ops(s->blk, &ide_cd_block_ops, s);
++        cdrom_audio_init(s, dev->audio_be);
++        ide_cd_refresh_cue(s, errp);
+     } else {
+         if (!blk_is_inserted(s->blk)) {
+             error_setg(errp, "Device needs media, but drive is empty");
+@@ -2844,6 +2901,9 @@ void ide_bus_set_irq(IDEBus *bus)
+ 
+ void ide_exit(IDEState *s)
+ {
++    cdrom_audio_cleanup(s);
++    cdrom_cue_close(s->cue);
++    s->cue = NULL;
+     timer_free(s->sector_write_timer);
+     qemu_vfree(s->smart_selftest_data);
+     qemu_vfree(s->io_buffer);
+@@ -2863,6 +2923,7 @@ static EndTransferFunc* transfer_end_table[] = {
+         ide_atapi_cmd_reply_end,
+         ide_atapi_cmd,
+         ide_dummy_transfer_stop,
++        ide_atapi_mode_select_pio_end,
+ };
+ 
+ static int transfer_end_table_idx(EndTransferFunc *fn)
+diff --git a/hw/ide/ide-dev.c b/hw/ide/ide-dev.c
+index 5d478588c6..6b508f1f9f 100644
+--- a/hw/ide/ide-dev.c
++++ b/hw/ide/ide-dev.c
+@@ -218,6 +218,7 @@ static const TypeInfo ide_hd_info = {
+ 
+ static const Property ide_cd_properties[] = {
+     DEFINE_IDE_DEV_PROPERTIES(),
++    DEFINE_AUDIO_PROPERTIES(IDEDrive, dev.audio_be),
+ };
+ 
+ static void ide_cd_class_init(ObjectClass *klass, const void *data)
+diff --git a/hw/ide/ide-internal.h b/hw/ide/ide-internal.h
+index 094772209d..5dc445000d 100644
+--- a/hw/ide/ide-internal.h
++++ b/hw/ide/ide-internal.h
+@@ -231,6 +231,7 @@
+ #define GPCMD_MODE_SENSE_10                 0x5a
+ #define GPCMD_PAUSE_RESUME                  0x4b
+ #define GPCMD_PLAY_AUDIO_10                 0x45
++#define GPCMD_PLAY_AUDIO_12                 0xa5
+ #define GPCMD_PLAY_AUDIO_MSF                0x47
+ #define GPCMD_PLAY_AUDIO_TI                 0x48
+ #define GPCMD_PLAY_CD                       0xbc
+@@ -291,11 +292,13 @@
+ #define ASC_LOGICAL_BLOCK_OOR                0x21
+ #define ASC_INV_FIELD_IN_CMD_PACKET          0x24
+ #define ASC_MEDIUM_MAY_HAVE_CHANGED          0x28
++#define ASC_CMD_SEQ_ERROR                    0x2c
+ #define ASC_INCOMPATIBLE_FORMAT              0x30
+ #define ASC_MEDIUM_NOT_PRESENT               0x3a
+ #define ASC_SAVING_PARAMETERS_NOT_SUPPORTED  0x39
+ #define ASC_DATA_PHASE_ERROR                 0x4b
+ #define ASC_MEDIA_REMOVAL_PREVENTED          0x53
++#define ASC_ILLEGAL_MODE_FOR_THIS_TRACK      0x64
+ 
+ #define CFA_NO_ERROR            0x00
+ #define CFA_MISC_ERROR          0x09
+@@ -447,6 +450,7 @@ void ide_cancel_dma_sync(IDEState *s);
+ /* hw/ide/atapi.c */
+ void ide_atapi_cmd(IDEState *s);
+ void ide_atapi_cmd_reply_end(IDEState *s);
++void ide_atapi_mode_select_pio_end(IDEState *s);
+ 
+ int ide_handle_rw_error(IDEState *s, int error, int op);
+ 
+diff --git a/hw/ide/meson.build b/hw/ide/meson.build
+index ddd7066040..47c3e4e93e 100644
+--- a/hw/ide/meson.build
++++ b/hw/ide/meson.build
+@@ -5,7 +5,7 @@ system_ss.add(when: 'CONFIG_ALLWINNER_A10', if_true: files('ahci-allwinner.c'))
+ system_ss.add(when: 'CONFIG_IDE_BUS', if_true: files('ide-bus.c'))
+ system_ss.add(when: 'CONFIG_IDE_CF', if_true: files('cf.c'))
+ system_ss.add(when: 'CONFIG_IDE_CMD646', if_true: files('cmd646.c'))
+-system_ss.add(when: 'CONFIG_IDE_CORE', if_true: files('core.c', 'atapi.c'))
++system_ss.add(when: 'CONFIG_IDE_CORE', if_true: files('core.c', 'atapi.c', 'cdrom-cue.c'))
+ system_ss.add(when: 'CONFIG_IDE_DEV', if_true: files('ide-dev.c'))
+ system_ss.add(when: 'CONFIG_IDE_ISA', if_true: files('isa.c', 'ioport.c'))
+ system_ss.add(when: 'CONFIG_IDE_MACIO', if_true: files('macio.c'))
+diff --git a/include/hw/ide/ide-dev.h b/include/hw/ide/ide-dev.h
+index f5eaaf68e6..3056b067ac 100644
+--- a/include/hw/ide/ide-dev.h
++++ b/include/hw/ide/ide-dev.h
+@@ -23,10 +23,13 @@
+ #include "system/dma.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/block/block.h"
++#include "qemu/audio.h"
+ 
+ typedef struct IDEDevice IDEDevice;
+ typedef struct IDEState IDEState;
+ typedef struct IDEBus IDEBus;
++typedef struct CdromCueImage CdromCueImage;
++typedef struct CdromAudioState CdromAudioState;
+ 
+ typedef void EndTransferFunc(IDEState *);
+ 
+@@ -104,6 +107,8 @@ struct IDEState {
+     int lba;
+     int cd_sector_size;
+     int atapi_dma; /* true if dma is requested for the packet cmd */
++    CdromCueImage *cue;
++    CdromAudioState *cd_audio;
+     BlockAcctCookie acct;
+     BlockAIOCB *pio_aiocb;
+     QEMUIOVector qiov;
+@@ -165,6 +170,7 @@ struct IDEDevice {
+      */
+     uint16_t rotation_rate;
+     bool win2k_install_hack;
++    AudioBackend *audio_be;
+ };
+ 
+ typedef struct IDEDrive {
+-- 
+2.53.0
+

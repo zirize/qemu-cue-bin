@@ -1,0 +1,59 @@
+From 55e61891f5a2806e7e9144f06a94153835c9e35f Mon Sep 17 00:00:00 2001
+From: zirize <zirize@gmail.com>
+Date: Thu, 19 Nov 2026 22:17:39 +0900
+Subject: [PATCH 2/3] hw/ide: always emit MSF in READ TOC Format 2 (Full TOC)
+
+---
+ hw/ide/cdrom-cue.c | 24 +++++++-----------------
+ 1 file changed, 7 insertions(+), 17 deletions(-)
+
+diff --git a/hw/ide/cdrom-cue.c b/hw/ide/cdrom-cue.c
+index eacca0774e..55ee508944 100644
+--- a/hw/ide/cdrom-cue.c
++++ b/hw/ide/cdrom-cue.c
+@@ -702,20 +702,15 @@ int cdrom_cue_read_toc_raw(const CdromCueImage *img, uint8_t *buf, int msf,
+     *q++ = 0x00;
+     *q++ = 0x00;
+ 
+-    /* POINT 0xA2: lead-out position */
++    /* POINT 0xA2: lead-out position (MMC-3 Table 422: always MSF) */
+     *q++ = 1;
+     *q++ = last->control;
+     *q++ = 0;
+     *q++ = 0xa2;
+     *q++ = 0; *q++ = 0; *q++ = 0;
+-    if (msf) {
+-        *q++ = 0;
+-        cue_lba_to_msf(q, img->total_sectors);
+-        q += 3;
+-    } else {
+-        stl_be_p(q, img->total_sectors);
+-        q += 4;
+-    }
++    *q++ = 0;
++    cue_lba_to_msf(q, img->total_sectors);
++    q += 3;
+ 
+     /* Per-track descriptors */
+     for (i = 0; i < img->nb_tracks; i++) {
+@@ -725,14 +720,9 @@ int cdrom_cue_read_toc_raw(const CdromCueImage *img, uint8_t *buf, int msf,
+         *q++ = 0;
+         *q++ = tr->number;
+         *q++ = 0; *q++ = 0; *q++ = 0;
+-        if (msf) {
+-            *q++ = 0;
+-            cue_lba_to_msf(q, tr->index1_lba);
+-            q += 3;
+-        } else {
+-            stl_be_p(q, tr->index1_lba);
+-            q += 4;
+-        }
++        *q++ = 0;
++        cue_lba_to_msf(q, tr->index1_lba);
++        q += 3;
+     }
+ 
+     len = q - buf;
+-- 
+2.53.0
+

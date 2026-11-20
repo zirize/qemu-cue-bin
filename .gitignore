@@ -1,0 +1,5 @@
+# downloaded by tests/fetch-deps.sh
+tests/guest/
+# built and captured by the tests
+tests/out/
+__pycache__/
