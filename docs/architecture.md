@@ -2,7 +2,7 @@
 
 ## Patch Series
 
-Against upstream QEMU `5f664cd37a` (11.1.50), in `patches/`:
+Against QEMU 11.2.0 (tag `v11.2.0`), in `patches/`:
 
 1. `0001-hw-ide-add-CUE-BIN-and-CD-DA-DAE-analog-audio-suppor.patch` — core `.cue`/`.bin` parser (`hw/ide/cdrom-cue.{h,c}`), DAE (`READ TOC`, `READ CD`, `READ CD MSF`, `READ DISC INFORMATION`, `MODE SENSE 0x2A`), analog playback (`PLAY AUDIO 10/12/MSF`, `PAUSE/RESUME`, `STOP`, `READ SUB-CHANNEL`, `READ HEADER`, `MODE SENSE/SELECT 0x0E` -> QEMU `AudioBackend`).
 2. `0002-hw-ide-always-emit-MSF-in-READ-TOC-Format-2-Full-TOC.patch` — MMC-3 Table 422 compliance for Full TOC.

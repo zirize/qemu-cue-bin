@@ -1,4 +1,4 @@
-From 55e61891f5a2806e7e9144f06a94153835c9e35f Mon Sep 17 00:00:00 2001
+From 1152658a37034f013487f66da5aab938dc280e02 Mon Sep 17 00:00:00 2001
 From: zirize <zirize@gmail.com>
 Date: Thu, 19 Nov 2026 22:17:39 +0900
 Subject: [PATCH 2/3] hw/ide: always emit MSF in READ TOC Format 2 (Full TOC)

@@ -1,4 +1,4 @@
-From 88126040504cf1e3237b8df14579d9c8cd864ca6 Mon Sep 17 00:00:00 2001
+From c264c0e91fe120b66f4bb440bca644b3b5af4835 Mon Sep 17 00:00:00 2001
 From: zirize <zirize@gmail.com>
 Date: Thu, 19 Nov 2026 22:03:00 +0900
 Subject: [PATCH 1/3] hw/ide: add CUE/BIN and CD-DA (DAE + analog audio)
@@ -18,7 +18,7 @@ Subject: [PATCH 1/3] hw/ide: add CUE/BIN and CD-DA (DAE + analog audio)
  create mode 100644 hw/ide/cdrom-cue.h
 
 diff --git a/hw/ide/atapi.c b/hw/ide/atapi.c
-index 0ea149ad8c..57fab8d78d 100644
+index aec20f968d..23d217d969 100644
 --- a/hw/ide/atapi.c
 +++ b/hw/ide/atapi.c
 @@ -29,6 +29,7 @@
@@ -29,7 +29,7 @@ index 0ea149ad8c..57fab8d78d 100644
  #include "trace.h"
  
  #define ATAPI_SECTOR_BITS (2 + BDRV_SECTOR_BITS)
-@@ -55,6 +56,21 @@ static void lba_to_msf(uint8_t *buf, int lba)
+@@ -55,6 +56,21 @@ static void lba_to_msf(uint8_t *buf, int64_t lba)
      buf[2] = lba % 75;
  }
  
@@ -271,7 +271,7 @@ index 0ea149ad8c..57fab8d78d 100644
      }
  
 -    lba = ldl_be_p(buf + 2);
-     if (lba >= total_sectors || lba + nb_sectors - 1 >= total_sectors) {
+     if (lba >= total_sectors || nb_sectors > total_sectors - lba) {
          ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
          return;
      }
@@ -2070,10 +2070,10 @@ index 06e6bb6067..777fc7625e 100644
  
  static int transfer_end_table_idx(EndTransferFunc *fn)
 diff --git a/hw/ide/ide-dev.c b/hw/ide/ide-dev.c
-index 5d478588c6..6b508f1f9f 100644
+index 3e9ca6e340..5a2271dc67 100644
 --- a/hw/ide/ide-dev.c
 +++ b/hw/ide/ide-dev.c
-@@ -218,6 +218,7 @@ static const TypeInfo ide_hd_info = {
+@@ -220,6 +220,7 @@ static const TypeInfo ide_hd_info = {
  
  static const Property ide_cd_properties[] = {
      DEFINE_IDE_DEV_PROPERTIES(),
@@ -2116,7 +2116,7 @@ index 094772209d..5dc445000d 100644
  int ide_handle_rw_error(IDEState *s, int error, int op);
  
 diff --git a/hw/ide/meson.build b/hw/ide/meson.build
-index ddd7066040..47c3e4e93e 100644
+index be82ee8974..cdc2839419 100644
 --- a/hw/ide/meson.build
 +++ b/hw/ide/meson.build
 @@ -5,7 +5,7 @@ system_ss.add(when: 'CONFIG_ALLWINNER_A10', if_true: files('ahci-allwinner.c'))
@@ -2129,7 +2129,7 @@ index ddd7066040..47c3e4e93e 100644
  system_ss.add(when: 'CONFIG_IDE_ISA', if_true: files('isa.c', 'ioport.c'))
  system_ss.add(when: 'CONFIG_IDE_MACIO', if_true: files('macio.c'))
 diff --git a/include/hw/ide/ide-dev.h b/include/hw/ide/ide-dev.h
-index f5eaaf68e6..3056b067ac 100644
+index c6fd8d7eb1..618a2a0cab 100644
 --- a/include/hw/ide/ide-dev.h
 +++ b/include/hw/ide/ide-dev.h
 @@ -23,10 +23,13 @@
@@ -2147,7 +2147,7 @@ index f5eaaf68e6..3056b067ac 100644
  typedef void EndTransferFunc(IDEState *);
  
 @@ -104,6 +107,8 @@ struct IDEState {
-     int lba;
+     int64_t lba;
      int cd_sector_size;
      int atapi_dma; /* true if dma is requested for the packet cmd */
 +    CdromCueImage *cue;

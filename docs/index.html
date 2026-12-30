@@ -117,7 +117,7 @@ footer{text-align:center;padding:32px 20px;border-top:1px solid var(--border);co
 
 <pre><code>git clone https://gitlab.com/qemu-project/qemu.git
 cd qemu
-git checkout -b cue-bin 5f664cd37a     # tested base (QEMU 11.1.50)
+git checkout -b cue-bin v11.2.0
 git am /path/to/qemu-cue-bin/patches/000[1-3]-*.patch
 ./configure --target-list=i386-softmmu --enable-pipewire
 ninja -C build
@@ -161,15 +161,16 @@ QEMU=/path/to/qemu-system-i386 ./run-linux-test.sh "" q35    # AHCI</code></pre>
 
 <h2>Not submitted upstream</h2>
 
-<p>QEMU <a href="https://www.qemu.org/docs/master/devel/code-provenance.html">declines contributions that include or derive from AI-generated content</a>. These patches were written with Claude, so they are not in QEMU. They are offered as-is under QEMU's licence (GPL-2.0-or-later).</p>
+<p>QEMU does not take <a href="https://www.qemu.org/docs/master/devel/llm-usage.html">large contributions written mostly with AI tools</a>. These patches were written with Claude, so they are not in QEMU. They are offered as-is under QEMU's licence (GPL-2.0-or-later).</p>
 
 <h2 id="tested">Tested on</h2>
 
-<p>QEMU 11.1.50 (<code>5f664cd37a</code>) on Ubuntu 26.04 with KVM.</p>
+<p>Ubuntu 26.04 with KVM. The patches are against QEMU 11.2.0; the added code is the same as in the earlier version for 11.1.50, where the longer Windows runs were done.</p>
 <ul>
-<li>The Linux test passes on <code>pc</code> and <code>q35</code> with the synthetic disc and with real mixed-mode game rips (11 tracks; 25 tracks with <code>PREGAP</code> and <code>INDEX 00</code>). A plain <code>.iso</code> still works.</li>
-<li>Windows 98 SE (<code>pc</code>, AC97): four game CDs, including Quake, MechWarrior 2 and The Secret of Monkey Island, recognised as audio discs and played by CD Player on the analog path, across disc changes.</li>
-<li>Windows XP (<code>q35</code>, AC97): Digital CD Audio enabled after the registry fix above, and audio CDs played through it.</li>
+<li>QEMU 11.2.0: the Linux test passes on <code>pc</code> and <code>q35</code> with the synthetic disc and with real mixed-mode game rips (11 tracks; 25 tracks with <code>PREGAP</code> and <code>INDEX 00</code>). QEMU's own <code>ide-test</code>, <code>ahci-test</code> and <code>cdrom-test</code> pass too, and data reads from a plain <code>.iso</code> are correct.</li>
+<li>QEMU 11.2.0, combined build (see below): Windows 98 SE and Windows XP play audio CDs. Changing the disc from the monitor works too.</li>
+<li>QEMU 11.1.50, Windows 98 SE (<code>pc</code>, AC97): four game CDs, including Quake, MechWarrior 2 and The Secret of Monkey Island, recognised as audio discs and played by CD Player on the analog path, across disc changes.</li>
+<li>QEMU 11.1.50, Windows XP (<code>q35</code>, AC97): Digital CD Audio enabled after the registry fix above, and audio CDs played through it.</li>
 <li>Not run: DOS, Windows 95, Sound Blaster drivers.</li>
 </ul>
 <p>The patches apply cleanly together with the <a href="https://zirize.github.io/qemu-wayland-scaler/">Wayland scaler</a> and <a href="https://zirize.github.io/qemu-parallel-port-freeze/">parallel-port</a> series; see the <a href="https://zirize.github.io/qemu-retro-patches/">combined build guide</a>.</p>

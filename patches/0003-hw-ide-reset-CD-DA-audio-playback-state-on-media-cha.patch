@@ -1,4 +1,4 @@
-From 680ad461bac73ac3a8538b510a737d99e1bbc874 Mon Sep 17 00:00:00 2001
+From bd278b9f3aef20fec79254b42c74c8630ab70b02 Mon Sep 17 00:00:00 2001
 From: zirize <zirize@gmail.com>
 Date: Thu, 19 Nov 2026 22:40:50 +0900
 Subject: [PATCH 3/3] hw/ide: reset CD-DA audio playback state on media change

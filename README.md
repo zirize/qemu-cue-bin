@@ -45,7 +45,7 @@ Apply the patches to QEMU and build:
 ```bash
 git clone https://gitlab.com/qemu-project/qemu.git
 cd qemu
-git checkout -b cue-bin 5f664cd37a          # base the patches were tested on (11.1.50)
+git checkout -b cue-bin v11.2.0
 git am /path/to/qemu-cue-bin/patches/000[1-3]-*.patch
 ./configure --target-list=i386-softmmu --enable-pipewire   # or your host audio backend
 ninja -C build
@@ -124,19 +124,23 @@ Design notes and the traps found while writing this are in
 
 ## Tested on
 
-QEMU 11.1.50 (`5f664cd37a`) on Ubuntu 26.04 with KVM.
+Ubuntu 26.04 with KVM. The patches are against QEMU 11.2.0; the added code is the same as
+in the earlier version for 11.1.50, where the longer Windows runs were done.
 
-- The test above passes on `pc` (IDE) and `q35` (AHCI), with the synthetic disc and
+- QEMU 11.2.0: the test above passes on `pc` (IDE) and `q35` (AHCI), with the synthetic disc and
   with real mixed-mode game rips (an 11-track one, and a 25-track one with `PREGAP` and
-  `INDEX 00`). A plain `.iso` still boots on the upstream path.
-- Windows 98 SE (`pc`, AC97 with its WDM driver): the four game CDs (Quake,
+  `INDEX 00`), and so do QEMU's own `ide-test`, `ahci-test` and `cdrom-test`. Data reads
+  from a plain `.iso` are correct.
+- QEMU 11.2.0, combined build (see below): Windows 98 SE and Windows XP play audio CDs.
+  Changing the disc from the monitor works too.
+- QEMU 11.1.50, Windows 98 SE (`pc`, AC97 with its WDM driver): the four game CDs (Quake,
   MechWarrior 2, The Secret of Monkey Island with its `PREGAP`, and one more) recognised
   as audio discs and played by CD Player on the analog path, including disc changes
   from the monitor.
-- Windows XP (`q35`, AC97): Digital CD Audio enabled after the registry fix above, and
+- QEMU 11.1.50, Windows XP (`q35`, AC97): Digital CD Audio enabled after the registry fix above, and
   audio CDs played through it.
 - Not run: DOS, Windows 95, and Sound Blaster drivers.
-- The three patches also apply cleanly together with
+- On 11.2.0 the three patches also apply cleanly together with
   [qemu-wayland-scaler](https://github.com/zirize/qemu-wayland-scaler) and
   [qemu-parallel-port-freeze](https://github.com/zirize/qemu-parallel-port-freeze);
   the combined build is described at
@@ -144,7 +148,7 @@ QEMU 11.1.50 (`5f664cd37a`) on Ubuntu 26.04 with KVM.
 
 ## Status
 
-Not submitted upstream. QEMU
-[declines contributions that include or derive from AI-generated content](https://www.qemu.org/docs/master/devel/code-provenance.html),
+Not submitted upstream. QEMU does not take
+[large contributions written mostly with AI tools](https://www.qemu.org/docs/master/devel/llm-usage.html),
 and these patches were written with Claude. They are offered as-is. The patches are
 against QEMU and carry QEMU's licence (GPL-2.0-or-later); see [`LICENSE`](LICENSE).
